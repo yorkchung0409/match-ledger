@@ -1581,7 +1581,10 @@ body.subpage .app{padding-top:calc(16px + env(safe-area-inset-top))}
 }
 @keyframes pop{from{transform:translateY(-50%) scale(.94);opacity:0}to{transform:translateY(-50%) scale(1);opacity:1}}
 .cmodal h3{margin:0 0 8px;font-family:var(--font-display);font-size:15.5px;font-weight:650;letter-spacing:calc(.02em + var(--track-h))}
-.cmodal p{margin:0;font-size:12.5px;line-height:1.65;color:var(--muted)}
+.cmodal p{margin:0;font-size:12.5px;line-height:1.65;color:var(--muted);max-height:52vh;overflow:auto;overflow-wrap:anywhere}
+.restore-row{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:6px;padding:5px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.restore-row span{text-align:right;color:var(--text)}.restore-row strong{color:var(--brand)}
+.restore-note{display:block;margin-top:10px;color:var(--text)}
 .cact{display:flex;gap:9px;margin-top:18px}
 .cact button{flex:1;padding:11px;border-radius:var(--r-btn);font-size:13.5px;font-weight:550;background:var(--surface-2);border:var(--bw) solid rgba(var(--line-rgb),.07);color:var(--text)}
 .cact button.ok{background:var(--brand);border-color:var(--brand);color:var(--on-brand);font-weight:600}
@@ -2056,6 +2059,7 @@ button{transition:opacity .2s,transform .2s}button:active:not(:disabled){opacity
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M7 8l5-5 5 5"/><path d="M4 15v5h16v-5"/></svg>
           从备份文件恢复
         </button>
+        <button type="button" class="btn hidden" id="btnUndoRestore" style="grid-column:1/-1">回到上次恢复前</button>
         <button class="btn danger" id="btnClear">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>
           清空全部数据
@@ -2564,6 +2568,8 @@ button{transition:opacity .2s,transform .2s}button:active:not(:disabled){opacity
         <div class="help-body"><ul>
           <li>只保存在这台手机的浏览器里，不上传任何服务器；换浏览器、清缓存都会丢。</li>
           <li>换设备：旧设备「备份数据」导出 JSON → 新设备「从备份文件恢复」。</li>
+          <li>JSON 备份不含未修改的示例。恢复前会核对有效记录、比赛、平台、门票和期初；有损坏就停止，不会跳过坏记录后覆盖。</li>
+          <li>每次恢复只在本机保留一份操作前的账本。在「数据管理」点「回到上次恢复前」可切回，切回也会替换这份副本。清空全部数据会一起删除它。</li>
           <li>「导出表格」是 CSV，给 Excel 或表格软件用。</li>
           <li>「清空全部数据」不可撤销，动手前先备份。</li>
           <li>万一账本文件读坏了，会弹出一页让你先把原始内容导出来留底，不会静默清空。</li>
@@ -3720,7 +3726,7 @@ $('#storeReload').addEventListener('click', function(){
   location.reload();
 });
 window.addEventListener('beforeunload', function(e){
-  if (memoryOnly || pendingWrites) { e.preventDefault(); e.returnValue = ''; }
+  if (memoryOnly || pendingWrites || restoring) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // Web Locks 把比对与写入放在同一个临界区；旧浏览器退回同步比对，不能依赖异步 storage 事件。
@@ -3729,7 +3735,7 @@ function underWriteLock(action){
   return action();
 }
 var saveNotice = '';
-function saveDB(){
+function saveDB(clearUndo){
   dbRev++;
   markAllDirty();
   memoryOnly = true;
@@ -3746,6 +3752,10 @@ function saveDB(){
       return false;
     }
     diskBase = snapshot;
+    if (clearUndo === true) {
+      try { localStorage.removeItem(UNDO_KEY); paintUndo(); }
+      catch(e) { showStoreWarn('当前账本已清空，但回退副本未能删除。请检查存储权限后再试。'); return false; }
+    }
     storageOK = true;
     $('#storeWarn').classList.add('hidden');
     return true;
@@ -6198,7 +6208,7 @@ var navSelf = 0;     // 自己调 history.* 的时间戳，用来吞掉随之而
 var navPending = ''; // 自己退二级页后要落到的视图：back 是异步的，目标先存这里
 var pendingReload = false;
 function maybeReload(){
-  if (!pendingReload || pendingWrites || memoryOnly || !storageOK || suspendWrites || $$('.modal.open').length) return;
+  if (!pendingReload || restoring || pendingWrites || memoryOnly || !storageOK || suspendWrites || $$('.modal.open').length) return;
   pendingReload = false;
   location.reload();
 }
@@ -7786,24 +7796,38 @@ $('#btnCsv').addEventListener('click', function(){
   download(csv, '比赛记录_' + stamp() + '.csv', 'text/csv;charset=utf-8');
 });
 
-/* 备份里不写 demo 标记：那是「首次打开送的示例数据」的临时状态，
-   跟着备份回到设备上就会让「清空开始」变成一次误删真实数据的操作。 */
-function plainRecords(list){
-  return list.map(function(r){
-    var o = {};
-    for (var k in r) if (Object.prototype.hasOwnProperty.call(r, k) && k !== 'demo') o[k] = r[k];
-    return o;
-  });
+// 清空示例与导出使用同一规则，但导出不能修改屏幕上的账本。
+function personalData(src){
+  var linked = new Set(), keepEvents = new Set(), keepPlatforms = new Set();
+  src.tickets.forEach(function(t){ linked.add(t.earnedIn); linked.add(t.usedIn); });
+  function personal(item){
+    if (!item.demo) return item;
+    var copy = Object.assign({}, item); delete copy.demo; return copy;
+  }
+  var records = src.records.filter(function(r){
+    if (r.demo && !linked.has(r.id) && !usedTicketOf(r) && !wonTicketOf(r)) return false;
+    keepEvents.add(r.eventId); keepPlatforms.add(r.platformId); return true;
+  }).map(personal);
+  var events = src.events.filter(function(ev){
+    if (ev.demo && !keepEvents.has(ev.id)) return false;
+    keepPlatforms.add(ev.platformId); return true;
+  }).map(personal);
+  var platforms = src.platforms.filter(function(p){ return !p.demo || keepPlatforms.has(p.id); }).map(personal);
+  return {records: records, events: events, platforms: platforms};
 }
-
+function hasPersonalData(d){
+  return d.records.length || d.events.length || d.platforms.length || d.tickets.length || d.openingBalance != null;
+}
 function exportJSON(){
-  var data = JSON.stringify({
+  var personal = personalData(db);
+  var backup = Object.assign({
     app: 'matchledger', schemaVersion: SCHEMA_VERSION, exportedAt: new Date().toISOString(),
     openingBalance: db.openingBalance, openingCur: db.openingCur || 'CNY',
     fxRate: db.fxRate, fxUpdatedAt: db.fxUpdatedAt, fxSource: db.fxSource,
-    events: db.events, records: plainRecords(db.records), tickets: db.tickets || [],
-    platforms: db.platforms || []
-  }, null, 2);
+    tickets: db.tickets || []
+  }, personal);
+  if (!hasPersonalData(backup)) { toast('没有个人数据可备份，示例不计入备份'); return; }
+  var data = JSON.stringify(backup, null, 2);
   download(data, '赛场账本备份_' + stamp() + '.json', 'application/json;charset=utf-8');
 }
 
@@ -7818,38 +7842,203 @@ $('#storeWarnExport').addEventListener('click', function(){
   }
 });
 
-$('#btnImport').addEventListener('click', function(){ $('#fileInput').click(); });
-
-$('#fileInput').addEventListener('change', function(){
-  var f = this.files && this.files[0];
-  if (!f) return;
-  var reader = new FileReader();
-  reader.onload = function(){
-    var parsed = null;
-    try { parsed = JSON.parse(String(reader.result)); } catch(e) {}
-    if (!isObj(parsed) || !Array.isArray(parsed.records) || !Array.isArray(parsed.events)) {
-      toast('文件格式不对'); return;
-    }
-    askConfirm({
-      title: '恢复备份？',
-      desc: '将用备份中的 ' + parsed.records.length + ' 条记录覆盖当前全部数据，当前数据会被清掉。',
-      ok: '覆盖恢复', danger: true
-    }).then(function(ok){
-      if (!ok) return;
-      if (!currentDisk()) return;
-      var s = adoptData(parsed, false, true);
-      // 导入不信任外部来源标记；清理标记后只写入一次。
-      db.records.concat(db.events, db.platforms).forEach(function(item){ delete item.demo; });
-      saveDB();
-      resetFilters();   // 新数据的年份可能和旧筛选对不上，别一恢复就是空列表
-      renderAll();
-      switchView('records');
-      toast(s.dropped ? '已恢复，跳过 ' + s.dropped + ' 条无法识别' : '已恢复 ' + db.records.length + ' 条');
+/* V41：先在独立对象上校验、迁移和预览。计数以最终将写入的实体为准。 */
+var UNDO_KEY = LS_KEY + '.beforeRestore';
+var restoring = false;
+function checkBackup(p, localCopy){
+  function requireValid(ok, message){ if (!ok) throw new Error(message); }
+  requireValid(isObj(p) && Array.isArray(p.events) && Array.isArray(p.records), '文件不是完整的赛场账本');
+  requireValid(!('app' in p) || p.app === 'matchledger', '文件来自其他应用');
+  var version = 'schemaVersion' in p ? Number(p.schemaVersion) : 1;
+  requireValid(Number.isInteger(version) && version >= 1 && version <= SCHEMA_VERSION, '备份版本不支持，请核对文件或更新应用');
+  requireValid((version < 4 && p.tickets == null) || Array.isArray(p.tickets), '门票台账缺失或损坏');
+  requireValid((version < 6 && p.platforms == null) || Array.isArray(p.platforms), '平台列表缺失或损坏');
+  function amount(v, signed){
+    if (typeof v === 'string' && /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(v.trim())) v = Number(v);
+    return Number.isFinite(v) && (signed || v >= 0) && Math.abs(v) <= Number.MAX_SAFE_INTEGER / 100;
+  }
+  function optional(v){ return v == null || v === '' || amount(v, false); }
+  function currency(v){ return v == null || v === 'USD' || v === 'CNY'; }
+  function validTime(v){
+    if (typeof v !== 'string' || !TIME_RE.test(v)) return false;
+    var d = new Date(v + ':00Z');
+    return isFinite(d.getTime()) && d.toISOString().slice(0,16) === v;
+  }
+  var opening = 'openingBalance' in p ? p.openingBalance : p.opening;
+  var rate = 'fxRate' in p ? p.fxRate : p.rate;
+  requireValid((opening == null || opening === '' || amount(opening,true)) && currency(p.openingCur), '期初金额或币种无效');
+  requireValid(optional(rate) && (!Number(rate) || (Number(rate) >= 0.0001 && Number(rate) <= 10000)), '汇率无效');
+  [p.events,p.records,p.tickets || [],p.platforms || []].forEach(function(list){
+    var ids = new Set();
+    list.forEach(function(item){
+      requireValid(isObj(item), '备份含无法识别的数据项');
+      if (version < 4 && !item.id) return;
+      requireValid(typeof item.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.id) && !ids.has(item.id), '备份中存在无效或重复的编号');
+      ids.add(item.id);
     });
-  };
-  reader.readAsText(f);
+  });
+  var platformIds = new Set((p.platforms || []).map(function(x){ return x.id; }));
+  function checkPlatform(item){
+    requireValid(item.platformId == null || item.platformId === '' || platformIds.has(item.platformId), '平台关联缺失');
+  }
+  var eventNames = new Map();
+  p.events.forEach(function(e){
+    checkPlatform(e);
+    requireValid(e.kind == null || e.kind === 'regular' || e.kind === 'satellite', '比赛赛制无效');
+    requireValid(typeof e.name === 'string' && e.name.trim() && optional(e.unitPrice) && optional(e.buyin), '比赛名称或买入金额无效');
+    eventNames.set(e.id,e.name);
+  });
+  p.records.forEach(function(r,i){
+    var label = '第 ' + (i+1) + ' 条记录';
+    if (!r.eventName && r.eventId && eventNames.has(r.eventId)) r.eventName = eventNames.get(r.eventId);
+    requireValid(typeof r.eventName === 'string' && r.eventName.trim() && validTime(r.time), label + '缺少比赛或时间无效');
+    function cash(v){ return amount(v,false) || (version < 2 && v === ''); }
+    requireValid(cash(r.cost) && cash(r.income) && currency(r.cur) && optional(r.ticketCost) && optional(r.ticketWon) && currency(r.ticketCostCur), label + '金额或币种无效');
+    requireValid(r.stage == null || ['itm','ft','out'].indexOf(r.stage) >= 0, label + '成绩无效');
+    requireValid(r.eventKind == null || r.eventKind === 'regular' || r.eventKind === 'satellite', label + '赛制无效');
+    checkPlatform(r);
+    if (r.ticketWonN != null) {
+      requireValid(amount(r.ticketWonN,false) && Number(r.ticketWonN) === wonTicketN(r), label + '获票张数无效');
+    }
+    if (!r.id) r.id = uid();
+  });
+  (p.tickets || []).forEach(function(t){
+    requireValid(!t.earnedIn || t.earnedIn !== t.usedIn, '门票不能用于获票比赛本身');
+    requireValid((t.source === 'gift' || t.source === 'sat') && validTime(t.date) && optional(t.face) && currency(t.cur), '门票来源、日期或面值无效');
+  });
+  var result = sanitizeDB(p), d = result.data;
+  requireValid(!result.dropped, '有 ' + result.dropped + ' 项无法完整恢复');
+  var earned = new Map();
+  d.tickets.forEach(function(t,i){
+    var original = p.tickets && p.tickets[i];
+    if (original) requireValid((original.usedIn || null) === t.usedIn && (original.earnedIn || null) === t.earnedIn, '门票与比赛关联不一致');
+    if (t.earnedIn) earned.set(t.earnedIn,(earned.get(t.earnedIn)||0)+1);
+  });
+  d.records.forEach(function(r,i){
+    if (p.tickets) requireValid((p.records[i].ticketUsedId || null) === r.ticketUsedId, '用票记录缺失或重复');
+    requireValid((earned.get(r.id)||0) === wonTicketN(r), '获票张数与门票台账不一致');
+  });
+  if (!localCopy) {
+    var before = d.records.length;
+    Object.assign(d, personalData(d));
+    result.skippedDemo = before - d.records.length;
+    requireValid(hasPersonalData(d), '备份为空或只有示例，不能覆盖当前账本');
+  }
+  return result;
+}
+function previewRestore(result, localCopy){
+  var next = result.data;
+  function row(label,a,b){ return '<span class="restore-row"><b>' + label + '</b><span>' + esc(a) + '</span><span><strong>' + esc(b) + '</strong></span></span>'; }
+  function opening(d){ return d.openingBalance == null ? '—' : fmtIn(d.openingBalance,d.openingCur); }
+  function free(d){ return d.tickets.filter(function(t){ return !t.usedIn; }).length; }
+  var dates = next.records.map(function(r){ return r.time.slice(0,10); }).sort();
+  var notes = [];
+  if (dates.length) notes.push(dates[0] + (dates[0] === dates[dates.length-1] ? '' : ' 至 ' + dates[dates.length-1]));
+  if (result.upgraded) notes.push('将转换旧版格式');
+  if (result.fixed) notes.push('已规范 ' + result.fixed + ' 项字段或格式');
+  if (result.skippedDemo) notes.push('已排除 ' + result.skippedDemo + ' 条示例');
+  if (!next.records.length) notes.push('目标没有比赛记录，现有记录将全部移除');
+  if (localCopy && next.records.some(function(r){ return r.demo; })) notes.push('本机副本含示例');
+  return row('数据对比','当前','恢复后') + row('有效记录',db.records.length,next.records.length) + row('比赛',db.events.length,next.events.length)
+    + row('平台',db.platforms.length,next.platforms.length) + row('门票 / 未用',db.tickets.length+' / '+free(db),next.tickets.length+' / '+free(next))
+    + row('期初',opening(db),opening(next)) + (notes.length ? '<span class="restore-note">' + notes.join(' · ') + '</span>' : '')
+    + '<span class="restore-note">整本替换，不会合并。本机仅保留本次操作前的副本，替换原有回退副本。</span>';
+}
+function paintUndo(){
+  var available = false;
+  try { available = !!localStorage.getItem(UNDO_KEY); } catch(e) {}
+  $('#btnUndoRestore').classList.toggle('hidden', !available);
+}
+function canRestore(){
+  if (pendingWrites || restoring) { toast('正在保存，请稍后再试'); return false; }
+  if (memoryOnly || !storageOK || suspendWrites) { toast('当前账本未安全保存，请先导出副本并核对'); return false; }
+  return currentDisk();
+}
+
+// 只有锁内、版本相符、原文副本写入并读回成功后才替换主键。主键 setItem 失败不改内存。
+function commitRestore(next, base, undoRaw){
+  if (base !== diskBase || pendingWrites || memoryOnly || !storageOK || !currentDisk()) return '账本已变化，本次未恢复，请重新核对';
+  var old = db, previous, saved = false, written = false;
+  var priorState = Object.assign({},state);
+  next.revision = uid();
+  var raw = JSON.stringify(next);
+  try {
+    previous = localStorage.getItem(UNDO_KEY);
+    if (undoRaw !== null && previous !== undoRaw) return '回退副本已变化，请重新核对';
+    localStorage.setItem(UNDO_KEY,base);
+    saved = true;
+    if (localStorage.getItem(UNDO_KEY) !== base || !currentDisk()) throw new Error('snapshot');
+    localStorage.setItem(LS_KEY,raw);
+    written = true;
+    if (localStorage.getItem(LS_KEY) !== raw) throw new Error('verify');
+    diskBase = raw; db = next; dbRev++; markAllDirty(); resetFilters();
+    paintView('records',true); paintCurSegs(); switchView('records');
+    return '';
+  } catch(e) {
+    db = old; Object.assign(state,priorState); dbRev++; markAllDirty();
+    try {
+      if (written) {
+        // 其他窗口已写入时绝不盲目回滚，避免第二次覆盖。
+        if (localStorage.getItem(LS_KEY) !== raw) throw new Error('changed');
+        localStorage.setItem(LS_KEY,base);
+        if (localStorage.getItem(LS_KEY) !== base) throw new Error('rollback');
+        diskBase = base;
+      }
+      if (saved && localStorage.getItem(UNDO_KEY) === base) {
+        if (previous === null) localStorage.removeItem(UNDO_KEY);
+        else localStorage.setItem(UNDO_KEY,previous);
+      }
+    } catch(rollbackError) {
+      suspendWrites = true;
+      writeBlockMsg = '恢复中断，无法确认本机状态。已停止写入，请先导出本页原账本，再重新载入核对。';
+      showStoreWarn(writeBlockMsg);
+      $('#storeReload').classList.remove('hidden');
+      return writeBlockMsg;
+    } finally {
+      if (written) { try { switchView(priorState.view,true); paintCurSegs(); } catch(displayError) { showFatal(displayError); } }
+    }
+    return written ? '恢复失败，已回到原账本' : '未能安全写入，原账本未覆盖。请检查本机存储空间和权限';
+  }
+}
+async function requestRestore(raw, localCopy, base){
+  if (!canRestore()) return;
+  if (base !== diskBase || confirmResolve || $$('.modal.open').length) { toast('页面或账本已变化，请重新选择备份'); return; }
+  var parsed, result;
+  try { parsed = JSON.parse(raw.replace(/^\uFEFF/,'')); }
+  catch(e) { toast('文件无法解析，未改动当前账本'); return; }
+  try { result = checkBackup(parsed, localCopy); }
+  catch(e) { toast((e instanceof TypeError ? '备份数据无效' : e.message) + '，未覆盖账本'); return; }
+  // 留底的原文也必须能通过同一套切回校验，不能只保证副本写得进去。
+  try { checkBackup(JSON.parse(base), true); }
+  catch(e) { toast('当前账本无法安全切回：' + e.message + '。请先导出并核对，未覆盖账本'); return; }
+  var ok = await askConfirm({title:localCopy ? '回到上次恢复前？' : '核对备份', desc:previewRestore(result,localCopy),ok:localCopy ? '确认切回' : '覆盖恢复', danger:true});
+  if (!ok || !canRestore()) return;
+  restoring = true;
+  try {
+    var message = await underWriteLock(function(){ return commitRestore(result.data,base,localCopy ? raw : null); });
+    toast(message || ('已恢复 ' + db.records.length + ' 条记录 · 可在数据管理中切回'));
+  } catch(e) { toast('无法完成恢复，请核对本机账本'); }
+  finally { restoring = false; paintUndo(); maybeReload(); }
+}
+$('#btnImport').addEventListener('click', function(){ if (canRestore()) $('#fileInput').click(); });
+$('#fileInput').addEventListener('change', function(){
+  var f = this.files && this.files[0], base = diskBase;
   this.value = '';
+  if (!f || !canRestore()) return;
+  if (f.size > 32 * 1024 * 1024) { toast('文件过大，请核对是否为赛场账本备份'); return; }
+  var reader = new FileReader();
+  reader.onerror = reader.onabort = function(){ toast('读取文件失败，未改动当前账本'); };
+  reader.onload = function(){ requestRestore(String(reader.result),false,base); };
+  reader.readAsText(f);
 });
+$('#btnUndoRestore').addEventListener('click', function(){
+  if (!canRestore()) return;
+  var raw;
+  try { raw = localStorage.getItem(UNDO_KEY); } catch(e) {}
+  if (!raw) { toast('没有可读取的回退副本'); paintUndo(); return; }
+  requestRestore(raw,true,diskBase);
+});
+paintUndo();
 
 /* ---------- 兜底页的三个出口 ---------- */
 /* 导出的是 localStorage 里的原文，不经过任何整理：这时候「原封不动」比「整齐」重要 */
@@ -7898,6 +8087,7 @@ $('#fatalReset').addEventListener('click', function(){
       $('#fatalMsg').textContent = '账本已在其他页面更新，未清空。请重新载入。'; return;
     }
     localStorage.removeItem(LS_KEY + '.broken');
+    localStorage.removeItem(UNDO_KEY);
     localStorage.removeItem(LS_KEY);
     suspendWrites = true;
     location.reload();
@@ -8039,14 +8229,14 @@ $('#btnRateSave').addEventListener('click', function(){
 $('#btnClear').addEventListener('click', function(){
   askConfirm({
     title: '清空全部数据？',
-    desc: '所有比赛名（' + db.events.length + ' 个）、平台（' + (db.platforms || []).length + ' 个）和记录（' + db.records.length + ' 条）都会被删除，无法恢复。建议先导出备份。',
+    desc: '将删除 ' + db.records.length + ' 条记录、' + db.events.length + ' 个比赛、' + db.platforms.length + ' 个平台、' + db.tickets.length + ' 张票、期初和本机回退副本。不可撤销，建议先导出备份。',
     ok: '全部清空', danger: true
   }).then(function(ok){
-    if (!ok) return;
+    if (!ok || !canRestore()) return;
     db.events = []; db.records = []; db.tickets = []; db.platforms = [];
     db.openingBalance = null; db.openingCur = 'CNY';
     resetFilters();
-    saveDB(); renderAll(); toast('已清空');
+    saveDB(true); renderAll(); toast('已清空');
   });
 });
 
@@ -8197,26 +8387,7 @@ document.addEventListener('click', function(e){
   }
   var demoBtn = e.target.closest ? e.target.closest('#btnClearDemo') : null;
   if (demoBtn) {
-    // 旧版赛事和平台没有来源标记，宁可保留也不按名字或记录数量推断。
-    var linked = new Set(), keepEvents = new Set(), keepPlatforms = new Set();
-    db.tickets.forEach(function(t){ linked.add(t.earnedIn); linked.add(t.usedIn); });
-    db.records = db.records.filter(function(r){
-      if (r.demo && !linked.has(r.id) && !usedTicketOf(r) && !wonTicketOf(r)) return false;
-      delete r.demo;
-      keepEvents.add(r.eventId); keepPlatforms.add(r.platformId);
-      return true;
-    });
-    db.events = db.events.filter(function(ev){
-      if (ev.demo && !keepEvents.has(ev.id)) return false;
-      delete ev.demo;
-      keepPlatforms.add(ev.platformId);
-      return true;
-    });
-    db.platforms = db.platforms.filter(function(p){
-      if (p.demo && !keepPlatforms.has(p.id)) return false;
-      delete p.demo;
-      return true;
-    });
+    Object.assign(db, personalData(db));
     resetFilters();
     saveDB(); renderAll(); toast('已清空示例');
     return;
