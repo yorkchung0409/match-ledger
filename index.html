@@ -1762,6 +1762,7 @@ button{transition:opacity .2s,transform .2s}button:active:not(:disabled){opacity
     <span class="sw-ico">!</span>
     <span class="sw-txt" id="storeWarnText">本机存储不可用，改动还没存上。请先导出备份，刷新会丢。</span>
     <button class="sw-btn" id="storeWarnExport" type="button">导出备份</button>
+    <button class="sw-btn hidden" id="storeReload" type="button">重新载入</button>
   </div>
   <header class="brand">
     <div class="logo">
@@ -3258,6 +3259,7 @@ function cleanEvent(e){
   var o = { id: id, name: name, note: note, createdAt: created,
     unitPrice: unitPrice > 0 ? unitPrice : null, kind: kind, paidPct: paidPct,
     platformId: platformId };
+  if (e.demo === true) o.demo = true;
   return { e: o, fix: fix };
 }
 
@@ -3273,7 +3275,9 @@ function cleanPlatform(p){
   var o2 = money(p.order);
   var order = isFinite(o2) && o2 > 0 ? o2 : 0;
   if (order !== p.order) fix = true;
-  return { p: { id: id, name: name.slice(0, 40), order: order }, fix: fix };
+  var platform = { id: id, name: name.slice(0, 40), order: order };
+  if (p.demo === true) platform.demo = true;
+  return { p: platform, fix: fix };
 }
 
 /* v4 门票流水：一条票一条记录。票不是比赛，不产生场次。
@@ -3629,13 +3633,29 @@ function showStoreWarn(msg){
   if (w) w.classList.remove('hidden');
 }
 
+// 原文也是旧版没有 revision 时的版本凭证。只有成功读到 null 才表示首次启动。
+var diskBase, pendingWrites = 0, stalePage = false, memoryOnly = false;
+function blockRead(message, raw){
+  suspendWrites = true;
+  storageOK = false;
+  writeBlockMsg = message;
+  rawBackup = raw || null;
+  dbIssue = { kind: 'blocked' };
+  return false;
+}
 function loadDB(){
-  var raw = null;
-  try { raw = localStorage.getItem(LS_KEY); } catch(e) {}
-  if (raw) {
+  var raw;
+  try { raw = localStorage.getItem(LS_KEY); } catch(e) {
+    return blockRead('暂时无法读取本机存储。请检查浏览器存储权限后重试，原账本未被改写。');
+  }
+  diskBase = raw;
+  if (raw !== null) {
     var p = null;
     var brokenRaw = false;
     try { p = JSON.parse(raw); } catch(e) { p = null; }
+    if (p && Number(p.schemaVersion) > SCHEMA_VERSION) {
+      return blockRead('本机账本来自更新版本，请更新应用后重试。已暂停写入，避免降级覆盖。', raw);
+    }
     // 合法 JSON 不等于合法账本：{"schemaVersion":6} 这种对象以前会被当成
     // 「正常空账本」，随后一次保存就把原数据盖掉。records / events 不是数组
     // 一律按读取失败处理，原文留底、暂停写入。
@@ -3676,27 +3696,79 @@ var dirty = { records: true, events: true, data: true };
 function markAllDirty(){ dirty.records = true; dirty.events = true; dirty.data = true; }
 var dbRev = 0;    // 每次写盘自增，用来让筛选缓存失效
 
-/* 返回是否真的写进了本机。失败时保留内存里的数据（刚记的一笔不该凭空消失），
-   但绝不能让调用方报「已记录」：toast 会带警示，顶部还有常驻条和导出入口。 */
+function markStale(){
+  stalePage = true;
+  suspendWrites = true;
+  writeBlockMsg = memoryOnly || pendingWrites
+    ? '其他页面已更新账本。本页改动未保存，请先导出本页副本，再重新载入并核对。不要直接覆盖恢复。'
+    : '其他页面已更新账本，本页已暂停保存。请重新载入最新账本。';
+  showStoreWarn(writeBlockMsg);
+  $('#storeReload').classList.remove('hidden');
+  return false;
+}
+function currentDisk(){
+  if (suspendWrites) return false;
+  try { return localStorage.getItem(LS_KEY) === diskBase || markStale(); }
+  catch(e) { showStoreWarn('无法核对本机账本，未覆盖原数据。请先导出本页副本。'); return false; }
+}
+window.addEventListener('storage', function(e){
+  if ((e.key === LS_KEY || e.key === null) && !suspendWrites) currentDisk();
+});
+$('#storeReload').addEventListener('click', function(){
+  if (pendingWrites) return;
+  if ((memoryOnly || $$('.modal.open').length) && !window.confirm('重新载入会丢弃本页未保存的修改，请先导出本页副本。仍要继续吗？')) return;
+  location.reload();
+});
+window.addEventListener('beforeunload', function(e){
+  if (memoryOnly || pendingWrites) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// Web Locks 把比对与写入放在同一个临界区；旧浏览器退回同步比对，不能依赖异步 storage 事件。
+function underWriteLock(action){
+  if (navigator.locks && navigator.locks.request) return navigator.locks.request(LS_KEY, action);
+  return action();
+}
+var saveNotice = '';
 function saveDB(){
-  dbRev++;          // 内存数据已变，筛选缓存无论如何都要失效
+  dbRev++;
   markAllDirty();
-  if (suspendWrites) {
-    showStoreWarn(writeBlockMsg || '账本原文没能另存，已暂停自动写入。请先导出留底，别刷新页面。');
-    return false;
+  memoryOnly = true;
+  if (stalePage) return markStale();
+  if (suspendWrites) { showStoreWarn(writeBlockMsg); return false; }
+  pendingWrites++;
+  function commit(){
+    if (!currentDisk()) return false;
+    db.revision = uid();
+    var snapshot = JSON.stringify(db);
+    try { localStorage.setItem(LS_KEY, snapshot); }
+    catch(e) {
+      showStoreWarn('本机存储不可用，改动还没存上。请先导出备份，刷新会丢。');
+      return false;
+    }
+    diskBase = snapshot;
+    storageOK = true;
+    $('#storeWarn').classList.add('hidden');
+    return true;
+  }
+  function finish(ok){
+    pendingWrites--;
+    if (!pendingWrites) {
+      memoryOnly = !ok;
+      var notice = saveNotice;
+      saveNotice = '';
+      if (notice || !ok) toast(ok ? notice : '未保存');
+      if (ok && pendingReload) maybeReload();
+    }
+    return ok;
+  }
+  function failed(){
+    showStoreWarn('本机存储不可用，改动还没存上。请先导出备份，刷新会丢。');
+    return finish(false);
   }
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(db));
-    // 之前失败过一次（配额满 / 隐私模式）后来又能写了，提示要跟着恢复，
-    // 否则用户释放了空间、后续每次都还被告知「没存上」
-    storageOK = true;
-    var w = document.getElementById('storeWarn');
-    if (w) w.classList.add('hidden');
-    return true;
-  } catch(e) {
-    showStoreWarn('本机存储不可用，改动还没存上。请先导出备份，刷新会丢。');
-    return false;
-  }
+    var result = underWriteLock(commit);
+    return typeof result === 'boolean' ? finish(result) : result.then(finish, failed);
+  } catch(e) { return failed(); }
 }
 function seed(){
   var y = new Date().getFullYear();
@@ -3707,6 +3779,7 @@ function seed(){
   var e2 = { id: uid(), name: '周日快速赛', note: '买入 200', unitPrice: 200, platformId: p1.id, createdAt: Date.now() - 1000 };
   var e3 = { id: uid(), name: '周中赏金赛', note: '买入 500，赏金制', unitPrice: 500, platformId: p2.id, createdAt: Date.now() - 2000 };
   db.events = [e1, e2, e3];
+  db.events.concat(db.platforms).forEach(function(x){ x.demo = true; });
   db.tickets = [];
   var base = Date.now();
   db.records = [
@@ -6123,7 +6196,12 @@ function renderAll(){
    底部 tab 之间横跳不压历史 —— 否则按两次返回才退得出去，很烦。 */
 var navSelf = 0;     // 自己调 history.* 的时间戳，用来吞掉随之而来的 popstate / hashchange
 var navPending = ''; // 自己退二级页后要落到的视图：back 是异步的，目标先存这里
-var pendingReload = false; // 新 SW 已接管、等最后一层弹窗关掉再刷新
+var pendingReload = false;
+function maybeReload(){
+  if (!pendingReload || pendingWrites || memoryOnly || !storageOK || suspendWrites || $$('.modal.open').length) return;
+  pendingReload = false;
+  location.reload();
+}
 
 /* 当前这条历史是不是我们 push 出来的「比赛管理」。
    不能只看 hash：用户手改地址栏到 #/events 时 state 里没有这条标记，
@@ -6280,10 +6358,7 @@ function closeModal(id){
     _lastFocus = null;
   }
   // 新版本已经接管、只等这一层关掉：这时候刷新不会打断正在填的表单
-  if (!$$('.modal.open').length && pendingReload) {
-    pendingReload = false;
-    location.reload();
-  }
+  if (pendingReload) setTimeout(maybeReload, 0); // 等确认框的 Promise 完成，避免先刷新后写盘
 }
 function syncLock(){
   var any = $$('.modal.open').length > 0;
@@ -6326,9 +6401,11 @@ document.addEventListener('keydown', function(e){
 var toastTimer = null;
 function toast(msg){
   var t = $('#toast');
-  // 写盘失败期间，所有「已保存 / 已删除 / 已恢复」都不能原样报成功
-  var text = (!storageOK && typeof msg === 'string')
-    ? msg + ' · 未存上本机，先导出备份' : msg;
+  // 等实际写盘完成再报成功；导出不依赖账本主键写入。
+  var saving = /^(已(保存|更新|记录|添加|删除|改名|恢复|清空|清除期初|登记)|汇率已|期初已)/.test(msg);
+  if (saving && pendingWrites) { saveNotice = msg; return; }
+  var text = !storageOK && (saving || msg === '未保存')
+    ? (stalePage ? '账本已在其他页面更新，本页未保存，请先导出副本' : '未存上本机，请先导出备份') : msg;
   t.textContent = text;
   t.classList.add('show');
   clearTimeout(toastTimer);
@@ -6384,7 +6461,8 @@ function renderTicketChips(){
   var cur = form.ticketUsedId || '';
   var recTime = form.time || '';
   var list = ticketSorted((Array.isArray(db.tickets) ? db.tickets : []).filter(function(t){
-    if (t.usedIn && t.id !== cur) return false;      // 已经被别的场用掉了
+    if (form.id && t.earnedIn === form.id) return false; // 不能拿本场的奖励付本场的买入
+    if (t.usedIn && t.usedIn !== form.id) return false;
     if (t.id === cur) return true;                   // 当前选中的那张始终列出来
     // 补录更早的比赛时，不该能选「后来才赢到」的票 —— 那会造出
     // 「先用了、后来又赢」的不可能流水。保存时还有一道同样的校验。
@@ -6518,6 +6596,7 @@ function syncTicketUI(){
         : '赢到的是门票，不算现金收益；每张票面可留空，票数照样入台账。');
   }
 
+  if (tw && form.ticketWonN > 5 && incHint) incHint.textContent += ' 当前保留历史张数：' + form.ticketWonN + ' 张。';
   $$('#fTicketWonN button').forEach(function(b){
     b.classList.toggle('on', parseInt(b.getAttribute('data-n'), 10) === (form.ticketWonN || 1));
   });
@@ -6771,6 +6850,54 @@ function openRecordForm(id){
   openModal('mRecord');
 }
 
+// 先校验整笔变更，再增减实体。无关编辑不重建票，也不猜测旧账里缺失的关联。
+function updateRecordTickets(rid, prev, usedT, count, face){
+  var old = db.tickets.filter(function(t){ return t.earnedIn === rid; });
+  var oldN = wonTicketN(prev);
+  var changeCount = oldN !== count;
+  var changeFace = face !== (oldN ? ticketWonOf(prev) / oldN : 0);
+  var changeCur = prev && curOf(prev) !== form.cur;
+  var changeDate = prev && prev.time !== form.time;
+  var used = old.filter(function(t){ return !!t.usedIn && t.usedIn !== rid; });
+  if (changeCount && old.length !== oldN) {
+    toast('历史获票张数与台账不一致，请先核对门票，未修改张数'); return false;
+  }
+  if (changeCount && count < used.length) {
+    toast('已有 ' + used.length + ' 张用于其他比赛，请先在用票比赛中解除关联'); return false;
+  }
+  if (changeDate && used.some(function(t){
+    var owner = db.records.find(function(r){ return r.id === t.usedIn; });
+    return !owner || form.time > owner.time;
+  })) {
+    toast('获票时间不能晚于使用这张票的比赛'); return false;
+  }
+  if (changeCount && count < old.length) {
+    var remove = old.filter(function(t){ return !t.usedIn || t.usedIn === rid; }).slice(count - used.length);
+    db.tickets = db.tickets.filter(function(t){ return remove.indexOf(t) < 0; });
+  }
+  var owners = Object.create(null);
+  db.tickets.forEach(function(t){
+    if (t.usedIn === rid) t.usedIn = null;
+    if (t.earnedIn !== rid) return;
+    if (changeDate) t.date = form.time;
+    if (changeFace) t.face = face || null;
+    if (changeCur) t.cur = form.cur;
+    if (t.usedIn && (changeFace || changeCur)) owners[t.usedIn] = t;
+  });
+  if (changeFace || changeCur) db.records.forEach(function(r){
+    var t = owners[r.id];
+    if (t && r.ticketUsedId === t.id) {
+      r.ticketCost = t.face || 0; r.ticketCostCur = t.cur;
+    }
+  });
+  if (changeCount) for (var i = old.length; i < count; i++) {
+    db.tickets.push({ id: uid(), source: 'sat', face: face || null, cur: form.cur || 'CNY',
+      date: form.time || nowStr(), earnedIn: rid, usedIn: null, note: '', createdAt: Date.now() + i });
+  }
+  if (usedT) usedT.usedIn = rid;
+  return true;
+}
+
 function saveRecord(){
   clearFormErrors();
   if (!form.eventName) {
@@ -6819,8 +6946,14 @@ function saveRecord(){
     return;
   }
   // 不能用「还没赢到」的票：补录更早的比赛时，台账里后来的票不该出现。
-  // 例外：编辑一条本来就绑着这张票的旧记录时放行，不能因为历史数据不合规就锁死编辑。
-  var keptOldTicket = !!(prev && usedT && prev.ticketUsedId === usedT.id);
+  if (usedT && form.id && usedT.earnedIn === form.id) {
+    toast('不能用本场赢得的门票支付本场买入'); return;
+  }
+  if (usedT && usedT.usedIn && usedT.usedIn !== form.id) {
+    toast('这张票已用于其他比赛，请重新选票'); return;
+  }
+  // 旧数据时间异常不锁死备注编辑，但改时间或换票时必须重新校验。
+  var keptOldTicket = !!(prev && usedT && prev.ticketUsedId === usedT.id && prev.time === form.time);
   if (usedT && !ticketBefore(usedT, form.time) && !keptOldTicket) {
     toast('这张票是 ' + fmtWhen(usedT.date) + ' 才赢到的，不能用在更早的比赛上');
     return;
@@ -6828,8 +6961,9 @@ function saveRecord(){
   var ticketCost = usedT ? Math.max(0, money(usedT.face)) : 0;
   // 票面快照带上票自己的币种：$ 票用在一场 ¥ 记录里，显示不能变成 ¥
   var ticketCostCur = usedT ? (usedT.cur === 'USD' ? 'USD' : 'CNY') : null;
+  // 新建仍只提供 1–5 张；编辑不截断旧账本中已存在的张数。
   var wonN = (form.incomeKind === 'cash') ? 0
-    : Math.max(1, Math.min(5, parseInt(form.ticketWonN, 10) || 1));
+    : Math.max(1, Math.min(Math.max(5, wonTicketN(prev)), parseInt(form.ticketWonN, 10) || 1));
   var wonEach = (form.incomeKind === 'cash') ? 0 : Math.max(0, money($('#fTicketWon').value));
   // 卫星赛圈外、没有现金、票面也空着 —— 实际就是没赢到票。
   // 不能因为「收益类型」停在赢门票就凭空生成一张面值未知的票（会把命中率也算错）。
@@ -6850,20 +6984,9 @@ function saveRecord(){
   }
 
   var rid = form.id || uid();
-  // 编辑时先撤掉这条记录旧的票关联，再按当前表单重建 —— 不 diff，避免漏改一处
-  db.tickets = (db.tickets || []).filter(function(t){ return t.earnedIn !== rid; });
-  db.tickets.forEach(function(t){ if (t.usedIn === rid) t.usedIn = null; });
-  var freshTickets = [];
-  for (var ti = 0; ti < wonN; ti++) {
-    freshTickets.push({ id: uid(), source: 'sat', face: wonEach > 0 ? wonEach : null,
-      cur: form.cur || 'CNY', date: form.time || nowStr(), earnedIn: rid,
-      usedIn: null, note: '', createdAt: Date.now() + ti });
-  }
-  db.tickets = db.tickets.concat(freshTickets);
-  if (ticketUsedId) {
-    var pick = ticketById(ticketUsedId) || freshTickets[0] || null;
-    if (pick) { pick.usedIn = rid; ticketUsedId = pick.id; }
-    else ticketUsedId = null;
+  if (!updateRecordTickets(rid, prev, usedT, wonN, wonEach)) return;
+  if (prev && wonN === wonTicketN(prev) && wonN && wonEach === ticketWonOf(prev) / wonN) {
+    ticketWon = ticketWonOf(prev); // 仅改备注不对旧总面值做除乘往返
   }
 
   if (form.id) {
@@ -7295,6 +7418,7 @@ $('#btnEventSave').addEventListener('click', function(){
 
   var savedMsg = '';
   if (editingEvent) {
+    delete editingEvent.demo;
     editingEvent.name = name;
     editingEvent.note = note;
     editingEvent.unitPrice = buyin > 0 ? buyin : null;
@@ -7420,6 +7544,7 @@ $('#platList').addEventListener('click', function(e){
       if (platforms().some(function(x){ return x.name === v && x.id !== p1.id; })) {
         toast('已有同名平台'); renderPlatList(); return;
       }
+      delete p1.demo;
       p1.name = v.slice(0, 40);
       // 快照同步：历史记录上存的是平台名，不改就会一半新一半旧
       db.records.forEach(function(r){ if (r.platformId === p1.id) r.platformName = p1.name; });
@@ -7711,9 +7836,10 @@ $('#fileInput').addEventListener('change', function(){
       ok: '覆盖恢复', danger: true
     }).then(function(ok){
       if (!ok) return;
-      var s = adoptData(parsed, true);
-      // 老备份可能带着 demo 标记，恢复进来的一律当真实数据
-      db.records.forEach(function(r){ delete r.demo; });
+      if (!currentDisk()) return;
+      var s = adoptData(parsed, false, true);
+      // 导入不信任外部来源标记；清理标记后只写入一次。
+      db.records.concat(db.events, db.platforms).forEach(function(item){ delete item.demo; });
       saveDB();
       resetFilters();   // 新数据的年份可能和旧筛选对不上，别一恢复就是空列表
       renderAll();
@@ -7739,6 +7865,8 @@ $('#fatalExport').addEventListener('click', function(){
   download(raw, '赛场账本备份_' + stamp() + '.json', 'application/json;charset=utf-8');
 });
 $('#fatalFix').addEventListener('click', function(){
+  if (dbIssue && dbIssue.kind === 'blocked') { location.reload(); return; }
+  if (stalePage || pendingWrites) return;
   // 依次试主键、.broken、内存原文，取第一份「能解析且真的是账本」的。
   // 以前只读主键：主键若被写成空库，点「修复」只会把空库再洗一遍。
   var cands = [];
@@ -7756,17 +7884,27 @@ $('#fatalFix').addEventListener('click', function(){
   // 用户主动修复：解除读盘时的写入封锁，让清洗后的数据能重新落盘
   suspendWrites = false;
   writeBlockMsg = '';
-  adoptData(p, true);   // 认不出来的记录会被丢掉，能救的照旧保留
-  toast('已整理，正在重新加载');
-  setTimeout(function(){ location.reload(); }, 400);
+  adoptData(p, false, true);
+  Promise.resolve(saveDB()).then(function(ok){
+    if (ok) location.reload();
+    else $('#fatalMsg').textContent = '未保存修复结果，请先导出备份。';
+  });
 });
 $('#fatalReset').addEventListener('click', function(){
   if (!window.confirm('清空本机全部数据？所有比赛和记录都会被删除，无法恢复。')) return;
-  try {
-    localStorage.removeItem(LS_KEY);
+  if (pendingWrites || diskBase === undefined) return;
+  function reset(){
+    if (localStorage.getItem(LS_KEY) !== diskBase) {
+      $('#fatalMsg').textContent = '账本已在其他页面更新，未清空。请重新载入。'; return;
+    }
     localStorage.removeItem(LS_KEY + '.broken');
-  } catch(e) {}
-  location.reload();
+    localStorage.removeItem(LS_KEY);
+    suspendWrites = true;
+    location.reload();
+  }
+  Promise.resolve().then(function(){ return underWriteLock(reset); }).catch(function(){
+    $('#fatalMsg').textContent = '本机存储不可用，未能完成清空。';
+  });
 });
 
 /* 期初结余：只补「开始记账前已经累计」的那一笔，不造假样本 */
@@ -7818,6 +7956,7 @@ function setRate(v, src){
    取不到就静默沿用旧值 —— 记账不能被网络卡住。 */
 function fetchRate(opts){
   var silent = !opts || opts.silent !== false;
+  var requestedAtRev = dbRev;
   var hint = $('#rateHint'), btn = $('#btnRateFetch');
   if (btn) btn.disabled = true;
   if (hint && !silent) hint.textContent = '正在获取…';
@@ -7837,6 +7976,11 @@ function fetchRate(opts){
   function finish(v){
     clearTimeout(timer);
     if (btn) btn.disabled = false;
+    if (v > 0 && (requestedAtRev !== dbRev || !storageOK || !currentDisk())) {
+      if (hint) hint.textContent = rateSourceText();
+      if (!silent) toast('账本状态已变化，本次汇率未更新');
+      return;
+    }
     if (v > 0) {
       setRate(v, 'auto');
       if (!silent) toast('汇率已更新：1$ ≈ ¥' + fxShort());
@@ -7858,6 +8002,7 @@ function fetchRate(opts){
 
 /* 打开应用时顺手更新一次；失败过就在一小时内不再试，别每次刷新都卡网络 */
 function maybeAutoRate(){
+  if (suspendWrites || !storageOK) return;
   if (fxIsSet() && db.fxUpdatedAt && Date.now() - db.fxUpdatedAt < RATE_TTL) return;
   var t = 0;
   try { t = +localStorage.getItem(RATE_TRY_KEY) || 0; } catch(e) {}
@@ -8052,22 +8197,28 @@ document.addEventListener('click', function(e){
   }
   var demoBtn = e.target.closest ? e.target.closest('#btnClearDemo') : null;
   if (demoBtn) {
-    // 全是示例数据就整库清空；混着你自己的记录时只摘掉示例，别误删
-    var allDemo = db.records.length > 0 && db.records.every(function(r){ return r.demo; });
-    if (allDemo) {
-      db.events = []; db.records = []; db.tickets = []; db.platforms = [];
-      db.openingBalance = null; db.openingCur = 'CNY';
-      resetFilters();
-      saveDB(); renderAll(); toast('已清空示例');
-    } else {
-      db.records = db.records.filter(function(r){ return !r.demo; });
-      // 示例数据带的平台也一起摘掉：留着两个空平台，用户还得自己删
-      var usedP = Object.create(null);
-      db.events.forEach(function(e){ if (e.platformId) usedP[e.platformId] = 1; });
-      db.platforms = (db.platforms || []).filter(function(p){ return usedP[p.id]; });
-      resetFilters();
-      saveDB(); renderAll(); toast('已移除示例记录');
-    }
+    // 旧版赛事和平台没有来源标记，宁可保留也不按名字或记录数量推断。
+    var linked = new Set(), keepEvents = new Set(), keepPlatforms = new Set();
+    db.tickets.forEach(function(t){ linked.add(t.earnedIn); linked.add(t.usedIn); });
+    db.records = db.records.filter(function(r){
+      if (r.demo && !linked.has(r.id) && !usedTicketOf(r) && !wonTicketOf(r)) return false;
+      delete r.demo;
+      keepEvents.add(r.eventId); keepPlatforms.add(r.platformId);
+      return true;
+    });
+    db.events = db.events.filter(function(ev){
+      if (ev.demo && !keepEvents.has(ev.id)) return false;
+      delete ev.demo;
+      keepPlatforms.add(ev.platformId);
+      return true;
+    });
+    db.platforms = db.platforms.filter(function(p){
+      if (p.demo && !keepPlatforms.has(p.id)) return false;
+      delete p.demo;
+      return true;
+    });
+    resetFilters();
+    saveDB(); renderAll(); toast('已清空示例');
     return;
   }
 });
@@ -8159,9 +8310,17 @@ if (firstRun) {
   // 首次进入给个轻提示
   setTimeout(function(){ toast('示例数据，可一键清空'); }, 600);
 } else if (dbIssue) {
-  if (dbIssue.kind === 'read') {
-    // 解析失败时空库已经落盘，光靠一句 toast 用户拿不回原文 —— 直接把
-    // 带「导出原始数据」的兜底页顶上来（手机 PWA 里也进不了 DevTools）
+  if (dbIssue.kind === 'blocked') {
+    showFatal(null, 'read');
+    $('#fatal h3').textContent = '暂时无法打开账本';
+    $('#fatal p').textContent = writeBlockMsg;
+    $('#fatalMsg').textContent = '已暂停写入，未创建示例数据';
+    $('#fatalReset').classList.add('hidden');
+    $('#fatalExport').classList.toggle('hidden', !rawBackup);
+    $('#fatalFix').classList.remove('hidden');
+    $('#fatalFix').textContent = '重新读取';
+    $('#app').setAttribute('inert', '');
+  } else if (dbIssue.kind === 'read') {
     showFatal(null, 'read');
   } else {
     setTimeout(function(){
@@ -8200,10 +8359,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', function(){
     if (!hadController) { hadController = true; return; }   // 首次接管：页面本来就是新的
     pendingReload = true;
-    if (!$$('.modal.open').length) {
-      pendingReload = false;
-      location.reload();
-    }
+    maybeReload();
   });
 
   document.addEventListener('visibilitychange', function(){
